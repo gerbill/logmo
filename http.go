@@ -27,6 +27,12 @@ func (l *Logmo) send(message HttpMessage) error {
 	if err != nil {
 		return fmt.Errorf("error posting log message %s. Error: %+v", string(jsonBytes), err)
 	}
+	if message.Text != "" {
+		l.logmo("✅ Message sent: %s", message.Text)
+	}
+	if message.AlertAfterMinutes > 0 {
+		l.logmo("💚 HeartBeat %dm sent", message.AlertAfterMinutes)
+	}
 	return nil
 }
 

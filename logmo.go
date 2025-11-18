@@ -7,11 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"time"
 )
 
 type Logmo struct {
-	opts LogmoOpts
+	opts            LogmoOpts
+	queueEmpty      chan struct{}
+	pendingMessages int64 // Atomic counter for pending messages
 }
 
 type LogmoOpts struct {
@@ -68,7 +71,8 @@ func New(opts LogmoOpts) *Logmo {
 	}
 	opts.HTTP.SendQueue = make(chan HttpMessage, opts.HTTP.SendQueueSize)
 	l := &Logmo{
-		opts: opts,
+		opts:       opts,
+		queueEmpty: make(chan struct{}, 1),
 	}
 	go l.startHttpSender()
 	return l
@@ -127,6 +131,11 @@ func (l *Logmo) Print(format string, v ...any) {
 	print(l.opts.Name, "💬[PRINT]", message)
 }
 
+func (l *Logmo) logmo(format string, v ...any) {
+	message := fmt.Sprintf(format, v...)
+	print(l.opts.Name, "🐹[LOGMO]", message)
+}
+
 // Info logs an info message to console and file
 func (l *Logmo) Info(format string, v ...any) {
 	message := fmt.Sprintf(format, v...)
@@ -159,9 +168,10 @@ func (l *Logmo) Fatal(format string, v ...any) {
 // Send sends a message to the HTTP endpoint
 func (l *Logmo) Send(format string, v ...any) {
 	if l.opts.HTTP.APIKey == "" {
-		l.Print("⚠️ HTTP API Key is not set")
+		l.logmo("⚠️ HTTP API Key is not set")
 		return
 	}
+
 	message := fmt.Sprintf(format, v...)
 	notification := HttpMessage{
 		APIKey:    l.opts.HTTP.APIKey,
@@ -170,7 +180,13 @@ func (l *Logmo) Send(format string, v ...any) {
 		Text:      message,
 		TimeStamp: time.Now(),
 	}
-	go l.send(notification)
+
+	select {
+	case l.opts.HTTP.SendQueue <- notification:
+		atomic.AddInt64(&l.pendingMessages, 1)
+	default:
+		l.logmo("⚠️ Send queue is full, dropping message")
+	}
 }
 
 // HB sends a heartbeat message to the HTTP endpoint.
@@ -180,8 +196,46 @@ func (l *Logmo) HB(minutes int) {
 		Name:              l.opts.Name,
 		GroupID:           l.opts.HTTP.GroupID,
 		AlertAfterMinutes: minutes,
+		TimeStamp:         time.Now(),
 	}
-	go l.send(notification)
+
+	select {
+	case l.opts.HTTP.SendQueue <- notification:
+		atomic.AddInt64(&l.pendingMessages, 1)
+	default:
+		l.logmo("⚠️ Send queue is full, dropping heartbeat")
+	}
+}
+
+// Wait blocks until all pending notifications in the queue are sent
+func (l *Logmo) Wait() {
+	if atomic.LoadInt64(&l.pendingMessages) == 0 {
+		select {
+		case <-l.queueEmpty:
+		default:
+		}
+		return
+	}
+	select {
+	case <-l.queueEmpty:
+	default:
+	}
+	for {
+		if atomic.LoadInt64(&l.pendingMessages) == 0 {
+			return
+		}
+
+		select {
+		case <-l.queueEmpty:
+			if atomic.LoadInt64(&l.pendingMessages) == 0 {
+				return
+			}
+		case <-time.After(10 * time.Millisecond):
+			if atomic.LoadInt64(&l.pendingMessages) == 0 {
+				return
+			}
+		}
+	}
 }
 
 func timestamp() string {
